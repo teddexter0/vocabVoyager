@@ -1,8 +1,8 @@
 import ScreenGuide from './ScreenGuide';
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowUpRight, ArrowRight, BookOpen, Plus, Search, Volume2, RefreshCw, Download, Upload, X, Check, LogIn, LogOut, Bookmark, Sparkles, Headphones, Trash2 } from 'lucide-react';
+import { ArrowUpRight, ArrowRight, BookOpen, Plus, Search, Volume2, RefreshCw, Download, History, Upload, X, Check, LogIn, LogOut, Bookmark, Sparkles, Headphones, Trash2 } from 'lucide-react';
 import usePersonalVocabulary from '../hooks/usePersonalVocabulary';
-import { createEntry, gradeEntry, mergeEntries, normalizeTerm, readDeck, reviewQueue, validateBackup } from '../lib/personalVocabulary';
+import { createEntry, editEntry, gradeEntry, mergeEntries, normalizeTerm, readDeck, rebaseEntries, reviewQueue, validateBackup } from '../lib/personalVocabulary';
 import { lookupVocabulary, safeUrl } from '../lib/vocabularyLookup';
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
 import './PersonalVocabulary.css';
@@ -11,6 +11,15 @@ import Thesaurus from './Thesaurus';
 const SCENARIOS = ['With friends', 'At school or work', 'Telling a story'];
 const blankForm = () => ({ term: '', definition: '', heardIn: '', quote: '', register: '', origin: '', usage: '', popularity: '', examples: SCENARIOS.map(scenario => ({ scenario, text: '', kind: 'personal' })), sources: [] });
 const Link = ({ url, children }) => safeUrl(url) ? <a href={safeUrl(url)} target="_blank" rel="noreferrer">{children}<ArrowUpRight size={13}/></a> : <span>{children}</span>;
+
+function downloadBackup(serialized, label = '') {
+  const url = URL.createObjectURL(new Blob([serialized], { type: 'application/json' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `vocab-voyager${label}-${new Date().toISOString().slice(0, 10)}.json`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 function Sources({ sources = [] }) {
   return <div className="pv-sources">{sources.map((s, i) => <span key={i}><Link url={s.url}>{s.label}</Link>{s.license && <> · <Link url={s.licenseUrl}>{s.license}</Link></>}</span>)}{sources.some(s => s.label.includes('FreeDictionaryAPI')) && <Link url="https://freedictionaryapi.com">Powered by FreeDictionaryAPI.com</Link>}</div>;
@@ -52,7 +61,7 @@ export default function PersonalVocabulary({ onClassic, initialTab = 'home' }) {
   const modalRef = useRef(null);
   const importRef = useRef(null);
   const editingRef = useRef(null);
-  const { deck, update, status, error, ready, sync } = usePersonalVocabulary(user?.id);
+  const { deck, update, status, error, ready, sync, recovery } = usePersonalVocabulary(user?.id);
   const entries = deck.entries.filter(e => !e.deleted);
   const removed = deck.entries.filter(e => e.deleted);
   const due = reviewQueue(deck);
@@ -138,9 +147,16 @@ export default function PersonalVocabulary({ onClassic, initialTab = 'home' }) {
     const id = normalizeTerm(form.term);
     if (!id) return;
     if (entries.some(e => e.id === id && e.id !== editingRef.current)) { setLookupMessage('Already in your collection. Open the existing entry to edit it.'); return; }
-    const previous = deck.entries.find(e => e.id === editingRef.current);
-    const saved = previous ? { ...previous, ...form, id, updatedAt: Date.now() } : createEntry(form, deck.visit);
-    const result = update(d => ({ ...d, entries: [saved, ...d.entries.filter(e => e.id !== id).map(e => e.id === editingRef.current ? { ...e, deleted: true, updatedAt: Date.now() } : e)] }), { requirePersistence: true });
+    const fields = Object.fromEntries([...Object.keys(blankForm()), 'partOfSpeech', 'phonetic']
+      .filter(key => form[key] !== undefined).map(key => [key, form[key]]));
+    const result = update(d => {
+      const previous = d.entries.find(e => e.id === editingRef.current || e.id === id);
+      const saved = previous
+        ? editEntry(previous, { ...fields, id, deleted: false })
+        : createEntry(fields, d.visit);
+      return { ...d, entries: [saved, ...d.entries.filter(e => e.id !== id)
+        .map(e => e.id === editingRef.current ? editEntry(e, { deleted: true }) : e)] };
+    }, { requirePersistence: true });
     if (!result.persisted) {
       setLookupMessage('This browser could not save the word. Your draft is still here. Free some browser storage or download this draft before leaving.');
       return;
@@ -177,11 +193,10 @@ export default function PersonalVocabulary({ onClassic, initialTab = 'home' }) {
     setRevealed(false); setAnswer('');
   };
 
-  const exportDeck = () => {
-    const blob = new Blob([JSON.stringify(deck, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob); const link = document.createElement('a');
-    link.href = url; link.download = `vocab-voyager-${new Date().toISOString().slice(0, 10)}.json`; link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  const exportDeck = () => downloadBackup(JSON.stringify(deck, null, 2));
+  const exportGuest = () => {
+    try { downloadBackup(JSON.stringify(readDeck(localStorage)), '-guest'); }
+    catch { setNotice('The guest notebook could not be opened. Its browser data is still in place.'); }
   };
   const exportDraft = () => {
     const draft = createEntry(form, deck.visit);
@@ -192,8 +207,10 @@ export default function PersonalVocabulary({ onClassic, initialTab = 'home' }) {
   };
   const bringBrowserWords = () => {
     try {
-      const previous = readDeck(localStorage).entries.filter(entry => !entry.deleted);
-      const result = update(d => ({ ...d, entries: mergeEntries(d.entries, previous) }), { requirePersistence: true });
+      const guest = readDeck(localStorage);
+      const previous = guest.entries.filter(entry => !entry.deleted);
+      const result = update(d => ({ ...d, entries: mergeEntries(d.entries, rebaseEntries(previous, d.visit, guest.visit)) }),
+        { requirePersistence: true, preserveBackup: true });
       if (result.persisted) { setBrowserWords(0); setNotice("Your browser words are now in this account's collection. Cloud sync runs separately."); }
     } catch { setNotice('Those browser words could not be opened. Your existing collection was kept.'); }
   };
@@ -202,9 +219,13 @@ export default function PersonalVocabulary({ onClassic, initialTab = 'home' }) {
     if (!file) return;
     try {
       if (file.size > 10000000) throw new Error('Choose a backup smaller than 10 MB.');
-      const imported = validateBackup(JSON.parse(await file.text()));
-      update(d => ({ ...d, entries: mergeEntries(d.entries, imported.map(e => ({ ...e, nextVisit: d.visit }))) }));
-      setNotice('Backup imported. Newer versions of matching words were kept.');
+      const backup = JSON.parse(await file.text());
+      const imported = validateBackup(backup);
+      const result = update(d => ({ ...d, entries: mergeEntries(d.entries, rebaseEntries(imported, d.visit, backup.visit)) }),
+        { requirePersistence: true, preserveBackup: true });
+      setNotice(result.persisted
+        ? 'Backup merged with this collection, including recall progress.'
+        : 'This notebook could not save the import. Keep the backup to retry.');
     } catch (err) { setNotice(err.message); }
   };
   const authenticate = async event => {
@@ -247,14 +268,14 @@ export default function PersonalVocabulary({ onClassic, initialTab = 'home' }) {
       <div className="pv-sidebar-bottom"><button onClick={onClassic}><ArrowUpRight size={17}/>Original learning mode</button><a href="https://aave-ebon.vercel.app/" target="_blank" rel="noreferrer">Explore AAVE Ebon <ArrowUpRight size={15}/></a><span>Made for your own pace.</span></div>
     </aside>
 
-    <div className="pv-body"><header className="pv-topbar"><span>THE PERSONAL VOCABULARY NOTEBOOK</span><div><span className="pv-storage"><i/>{status}</span>{user ? <button className="pv-icon-button" aria-label="Sign out" onClick={async () => { await supabase.auth.signOut({ scope: 'local' }); setUser(null); }}><LogOut size={18}/></button> : <button className="pv-account" onClick={() => { setAuthMessage(''); setModal('auth'); }}><LogIn size={16}/>Account sync</button>}</div></header>
+    <div className="pv-body"><header className="pv-topbar"><span>THE PERSONAL VOCABULARY NOTEBOOK</span><div><span className="pv-storage" aria-live="polite"><i/>{status}</span>{user ? <button className="pv-icon-button" aria-label="Sign out" onClick={async () => { await supabase.auth.signOut({ scope: 'local' }); setUser(null); }}><LogOut size={18}/></button> : <button className="pv-account" onClick={() => { setAuthMessage(''); setModal('auth'); }}><LogIn size={16}/>Account sync</button>}</div></header>
     <main className="pv-main">
       {(notice || error) && <div role="status" className="pv-notice"><span>{error || notice}</span><button aria-label="Dismiss message" onClick={() => setNotice('')}><X size={16}/></button></div>}
-      {browserWords > 0 && <div className="pv-notice"><span>You have {browserWords} {browserWords === 1 ? 'word' : 'words'} saved before signing in.</span><button className="pv-secondary" onClick={bringBrowserWords}>Bring my words here</button></div>}
+      {browserWords > 0 && <div className="pv-notice"><span>You have {browserWords} {browserWords === 1 ? 'word' : 'words'} saved before signing in.</span><div className="pv-tools"><button title="Export guest backup" aria-label="Export guest backup" onClick={exportGuest}><Download size={18}/></button></div><button className="pv-secondary" onClick={bringBrowserWords}>Bring my words here</button></div>}
       {tab === 'thesaurus' ? <Thesaurus onCapture={captureSense}/> : tab === 'home' ? <>
         <section className="pv-hero"><div className="pv-eyebrow"><span/> COLLECT LANGUAGE. FIND YOUR VOICE.</div><h1>From the screen.<br/><em>Into your vocabulary.</em></h1><p>That perfect phrase from a show. The word that made you pause.<br className="pv-desktop-break"/> Keep it here. Learn its story. Make it part of yours.</p><button className="pv-primary" onClick={() => openCapture()}><Plus size={19}/>Add a word or phrase <ArrowUpRight size={18}/></button><span className="pv-hero-foot">Free lookups · Your pace · No daily streak to keep</span><div className="pv-hero-decoration" aria-hidden="true"><span>on the<br/><em>tip of<br/>my tongue</em></span><Bookmark size={34}/><i>FOUND IN THE WILD ↗</i></div></section>
         <section className="pv-return"><div className="pv-return-icon"><Sparkles size={24}/></div><div><span className="pv-eyebrow">A LITTLE RECALL GOES A LONG WAY</span><h2>{due.length ? `${due.length} ${due.length === 1 ? 'word is' : 'words are'} ready to come back to you.` : entries.length ? 'Your next good word is out there.' : 'Come back whenever. We’ll pick up here.'}</h2><p>{due.length ? 'Recall the meaning. Say it in a scene. See what sticks.' : 'New and tricky words return sooner; familiar ones get more space.'}</p></div><button className="pv-secondary" onClick={startReview} disabled={!due.length || !ready}>A quick practice <ArrowRight size={17}/></button></section>
-        <section className="pv-collection"><div className="pv-section-heading"><div><span className="pv-eyebrow">THE WORDS YOU WANT TO KEEP</span><h2>Your collection <span>{entries.length.toString().padStart(2, '0')}</span></h2></div><div className="pv-tools">{removed.length > 0 && <button title="Restore removed entries" aria-label="Restore removed entries" onClick={() => setModal('trash')}><Trash2 size={18}/></button>}<button title="Export backup" aria-label="Export backup" onClick={exportDeck}><Download size={18}/></button><button title="Import backup" aria-label="Import backup" onClick={() => importRef.current.click()}><Upload size={18}/></button>{user && <button aria-label="Retry cloud sync" onClick={sync}><RefreshCw size={18}/></button>}</div></div>
+        <section className="pv-collection"><div className="pv-section-heading"><div><span className="pv-eyebrow">THE WORDS YOU WANT TO KEEP</span><h2>Your collection <span>{entries.length.toString().padStart(2, '0')}</span></h2></div><div className="pv-tools">{removed.length > 0 && <button title="Restore removed entries" aria-label="Restore removed entries" onClick={() => setModal('trash')}><Trash2 size={18}/></button>}<button title="Export backup" aria-label="Export backup" onClick={exportDeck} disabled={!ready}><Download size={18}/></button>{recovery && <button title="Export pre-sync backup" aria-label="Export pre-sync backup" onClick={() => downloadBackup(recovery, '-before-sync')}><History size={18}/></button>}<button title="Import backup" aria-label="Import backup" onClick={() => importRef.current.click()}><Upload size={18}/></button>{user && <button aria-label="Retry cloud sync" onClick={sync}><RefreshCw size={18}/></button>}</div></div>
         {entries.length > 0 && <label className="pv-search"><Search size={18}/><input placeholder="Find a word, meaning, or show…" value={query} onChange={e => setQuery(e.target.value)}/></label>}
         {!entries.length ? <div className="pv-empty"><span className="pv-empty-icon"><Bookmark size={30}/></span><h3>Start with something you actually heard.</h3><p>A word. An idiom. A whole expression.<br/>Your collection starts with your curiosity.</p><div className="pv-suggestions">{['read the room', 'serendipity', 'the plot thickens'].map(term => <button key={term} onClick={() => openCapture(term)}>{term}<Plus size={14}/></button>)}</div><button className="pv-text-button" onClick={() => openCapture()}>Capture your first phrase <ArrowRight size={16}/></button></div> : <div className="pv-grid">{filtered.map((entry, i) => <button className="pv-word-card" key={entry.id} onClick={() => setModal({ id: entry.id })}><div className="pv-card-top"><span>{entry.term.includes(' ') ? 'EXPRESSION' : entry.partOfSpeech?.toUpperCase() || 'WORD'}</span><span>{String(i + 1).padStart(2, '0')}</span></div><h3>{entry.term}</h3><p>{entry.definition || 'A meaning waiting to be found.'}</p><div className="pv-card-bottom"><span>{entry.heardIn || 'Found in the wild'}</span><ArrowUpRight size={18}/></div></button>)}{!filtered.length && <p>No matches in your collection.</p>}</div>}
         </section><div className="pv-bottom-note"><span>01. NOTICE IT</span><span>02. UNDERSTAND IT</span><span>03. RECALL IT</span><span>04. MAKE IT YOURS</span></div>
@@ -279,8 +300,8 @@ export default function PersonalVocabulary({ onClassic, initialTab = 'home' }) {
         {examplesAvailable ? <><button className="pv-secondary" type="button" disabled={busy || !form.definition.trim()} onClick={generateExamples}><Sparkles size={16}/>Generate three practice scenes</button><p className="pv-fineprint">Sends this phrase, meaning and register to Google Gemini. Examples are AI written and can need correction. Free tier quotas apply.</p></> : <p className="pv-fineprint">Automatic scene generation is not connected on this installation. Dictionary lookup is free without a key.</p>}
         {[0, 1, 2].map(i => <label key={i} className="pv-field">{form.examples[i]?.scenario || SCENARIOS[i]}{form.examples[i]?.kind === 'source' ? ' · sourced' : form.examples[i]?.kind === 'ai' ? ' · AI practice example' : ' · your practice example'}<textarea rows={2} maxLength={2000} value={form.examples[i]?.text || ''} placeholder={`Use “${form.term || 'your phrase'}” ${['with a friend', 'at school or work', 'while telling a story'][i]}.`} onChange={e => { const examples = [...form.examples]; examples[i] = { scenario: SCENARIOS[i], text: e.target.value, kind: 'personal' }; change('examples', examples); }}/></label>)}
         <Sources sources={form.sources}/><div className="pv-modal-actions"><button type="button" className="pv-text-button" onClick={close}>Cancel</button><button className="pv-primary" type="submit" disabled={!form.term.trim() || !ready}><Bookmark size={17}/>Save to my vocabulary</button></div><p className="pv-fineprint pv-save-note">Saves on this browser immediately. No sign-in needed. Account sync is optional.</p>{error && <button type="button" className="pv-secondary" onClick={exportDraft}><Download size={17}/>Download this draft</button>}
-      </form> : modal === 'auth' ? <form onSubmit={authenticate}><span className="pv-eyebrow">TAKE YOUR WORDS WITH YOU</span><h2 id="pv-dialog-title">Your existing account.</h2><p>Sign in to sync your private notebook. Guest words stay separate; export and import them to move them into your account.</p><label className="pv-field">Email<input name="email" type="email" required autoComplete="email"/></label><label className="pv-field">Password<input name="password" type="password" required autoComplete="current-password"/></label>{authMessage && <p role="alert">{authMessage}</p>}<button className="pv-primary" disabled={authBusy}>{authBusy ? 'Signing in…' : 'Sign in'}</button><p className="pv-fineprint">Create an account or reset a password in Original learning mode.</p></form> : modal === 'trash' ? <><span className="pv-eyebrow">YOUR REMOVED WORDS</span><h2 id="pv-dialog-title">Nothing has to stay lost.</h2><p>Restore a phrase to your collection whenever you want.</p>{removed.map(entry => <div className="pv-modal-actions" key={entry.id}><span>{entry.term}</span><button className="pv-secondary" onClick={() => { update(d => ({ ...d, entries: d.entries.map(e => e.id === entry.id ? { ...e, deleted: false, updatedAt: Date.now() } : e) })); setNotice('Entry restored.'); }}>Restore <RefreshCw size={15}/></button></div>)}</> : activeEntry && <><span className="pv-eyebrow">YOUR PERSONAL DICTIONARY</span><h2 id="pv-dialog-title">{activeEntry.term}<button className="pv-listen" onClick={() => speak(activeEntry.term)} aria-label="Listen to phrase"><Volume2 size={23}/></button></h2><EntryDetails entry={activeEntry}/><div className="pv-modal-actions"><button className="pv-text-button" onClick={() => { update(d => ({ ...d, entries: d.entries.map(e => e.id === activeEntry.id ? { ...e, deleted: true, updatedAt: Date.now() } : e) })); setNotice(`“${activeEntry.term}” removed. Undo is available until you leave this page.`); setModal({ undo: activeEntry }); }}><Trash2 size={16}/>Remove</button><button className="pv-primary" onClick={() => openCapture('', activeEntry)}>Edit entry <ArrowRight size={17}/></button></div></>}
-      {modal?.undo && <><h2 id="pv-dialog-title">Entry removed.</h2><p>Changed your mind?</p><button className="pv-primary" onClick={() => { const entry = modal.undo; update(d => ({ ...d, entries: d.entries.map(e => e.id === entry.id ? { ...e, deleted: false, updatedAt: Date.now() } : e) })); setModal(null); setNotice('Entry restored.'); }}>Undo removal</button></>}
+      </form> : modal === 'auth' ? <form onSubmit={authenticate}><span className="pv-eyebrow">TAKE YOUR WORDS WITH YOU</span><h2 id="pv-dialog-title">Your existing account.</h2><p>Sign in to sync your private notebook. Guest words stay separate; export and import them to move them into your account.</p><label className="pv-field">Email<input name="email" type="email" required autoComplete="email"/></label><label className="pv-field">Password<input name="password" type="password" required autoComplete="current-password"/></label>{authMessage && <p role="alert">{authMessage}</p>}<button className="pv-primary" disabled={authBusy}>{authBusy ? 'Signing in…' : 'Sign in'}</button><p className="pv-fineprint">Create an account or reset a password in Original learning mode.</p></form> : modal === 'trash' ? <><span className="pv-eyebrow">YOUR REMOVED WORDS</span><h2 id="pv-dialog-title">Nothing has to stay lost.</h2><p>Restore a phrase to your collection whenever you want.</p>{removed.map(entry => <div className="pv-modal-actions" key={entry.id}><span>{entry.term}</span><button className="pv-secondary" onClick={() => { update(d => ({ ...d, entries: d.entries.map(e => e.id === entry.id ? editEntry(e, { deleted: false }) : e) })); setNotice('Entry restored.'); }}>Restore <RefreshCw size={15}/></button></div>)}</> : activeEntry && <><span className="pv-eyebrow">YOUR PERSONAL DICTIONARY</span><h2 id="pv-dialog-title">{activeEntry.term}<button className="pv-listen" onClick={() => speak(activeEntry.term)} aria-label="Listen to phrase"><Volume2 size={23}/></button></h2><EntryDetails entry={activeEntry}/><div className="pv-modal-actions"><button className="pv-text-button" onClick={() => { update(d => ({ ...d, entries: d.entries.map(e => e.id === activeEntry.id ? editEntry(e, { deleted: true }) : e) })); setNotice(`“${activeEntry.term}” removed. Undo is available until you leave this page.`); setModal({ undo: activeEntry }); }}><Trash2 size={16}/>Remove</button><button className="pv-primary" onClick={() => openCapture('', activeEntry)}>Edit entry <ArrowRight size={17}/></button></div></>}
+      {modal?.undo && <><h2 id="pv-dialog-title">Entry removed.</h2><p>Changed your mind?</p><button className="pv-primary" onClick={() => { const entry = modal.undo; update(d => ({ ...d, entries: d.entries.map(e => e.id === entry.id ? editEntry(e, { deleted: false }) : e) })); setModal(null); setNotice('Entry restored.'); }}>Undo removal</button></>}
     </section></div>}
   </div>;
 }

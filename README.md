@@ -46,9 +46,15 @@ The mobile app is unchanged.
   up a database. It adds a separate table with owner-only RLS and explicit grants;
   the legacy word bank is unchanged. Guest words stay separate: after signing in,
   use **Bring my words here** or export/import to copy them into an account.
-  Cloud sync status is separate from browser saving. Entry merges keep the latest timestamp, including
-  recoverable removal markers. Simultaneous edits use last-write-wins; this is
-  not a collaborative editor. The collection toolbar includes manual retry.
+  Each browser keeps a pre-sync recovery copy, which you can export with the
+  history button in **Your collection**. Use the download button for the current
+  collection, including recall progress and recoverable removals. Import merges
+  a backup into the open collection.
+  Signed-in browsers retry when they regain focus or connectivity and refresh
+  periodically while open. Sync combines words from both devices, resolves
+  content and recall changes separately, and checks the last cloud revision
+  before uploading an edit. For old backups with overlapping recall history,
+  it keeps the latest assessment and highest recorded review and lapse counts.
   [verify_personal_vocabulary.sql](vocabVoyager/sql/verify_personal_vocabulary.sql)
   checks saving, upserts, removals and account isolation with the authenticated
   database role. It requires an existing account and rolls back all test writes.
